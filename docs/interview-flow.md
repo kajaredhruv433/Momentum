@@ -1,65 +1,122 @@
 # Momentum Interview Flow
 
-Momentum pairs an adaptive interviewer with a predictable session structure. The panel responds to candidate answers, while the interview controller keeps the session within three timed stages: Normal, Extended, and Final.
+A Momentum interview pairs an **adaptive panel** with a **fixed lifecycle**. The panel decides what to ask. The server decides when the interview moves on and when it ends.
 
-## The three-stage lifecycle
+---
+
+## 1. Before the interview
+
+1. **Apply and launch.** The candidate applies for a role in the portal and launches the interview. Role requirements and the parsed resume become the interview context.
+2. **Panel assembly.** Momentum creates a panel of **one to five personas** for that role, such as an HR Manager, a Lead Technical Interviewer and a Product Manager. Each has a role, seniority, evaluation focus and a voice that suits the role.
+3. **Readiness check.** The candidate checks their camera and microphone. The camera preview stays on the device and is never recorded.
+4. **Project selection (Version 3).** The candidate connects GitHub, picks the project they want to discuss (pre-selected if their resume links it), and approves a temporary, isolated analysis. The original repository is never modified.
+
+---
+
+## 2. The three-stage lifecycle
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Normal
-    Normal --> Extended: Normal stage completes
-    Normal --> Conclusion: Interview closes early
-    Extended --> Final: Extended stage completes
-    Final --> Conclusion: Final response completes
-    Conclusion --> Evaluation: Closing is complete
-    Evaluation --> [*]
+    direction LR
+    [*] --> Normal: first question spoken (clock starts)
+    Normal --> Extended: base time reached
+    Normal --> Concluding: enough evidence
+    Extended --> Final: extended threshold reached
+    Extended --> Concluding: enough evidence
+    Final --> Concluding: final answer received
+    Concluding --> Reporting: closing speech finished
+    Reporting --> [*]
 ```
 
-The server controls the stage clock and transitions. Exact session length can vary with the configured interview plan: a session may finish after the normal stage or continue through extended and final rounds. This gives candidates a defined time boundary while leaving the question path adaptive.
+| Stage | Default timing | Focus |
+|---|---|---|
+| **Normal** | 0–30 min | Broad, adaptive coverage, using every interview tool |
+| **Extended** | 30–45 min | Deeper probing of areas that are still unclear |
+| **Final** | 45 min + | One last evaluation question, then close |
 
-## What happens inside a stage
+**Why fixed stages?** An adaptive AI interviewer always has one more follow-up to ask. Without a fixed lifecycle, a 30-minute interview can stretch for hours. Momentum's stages give a **predictable time budget** that still varies by candidate. A strong candidate can finish in Normal, while an unclear one gets the extended and final rounds. The clock is server-owned, starts at the first spoken question, and **pauses during the repository coding round**.
 
-1. A panel member asks a role-appropriate question based on the candidate context and areas that still need evidence.
-2. The candidate responds by voice; speech is transcribed for the interview record. The candidate may also submit typed answers when appropriate.
-3. The controller considers the answer and current interview state, then chooses a follow-up, a new area, another interviewer, an available tool, or a transition.
-4. The interview room displays the next turn, transcript, and any relevant response tool.
+---
 
-The panel's roles provide different perspectives, such as technical depth, project ownership, communication, or product judgment. They share the session context and are coordinated through the same interview flow.
+## 3. Inside one turn
 
-## Optional assessment modes
+1. **Ask.** The selected persona asks the question in their own voice, and their tile lights up.
+2. **Answer.** The candidate speaks (streamed to speech-to-text and shown live in the transcript), types, draws on the canvas or writes code in the typing pad.
+3. **Record.** The backend saves the question and answer, updates the covered competencies, and broadcasts progress events to the room.
+4. **Decide.** The stage decision engine reads the full context and proposes the next action and the panel member who should ask it.
+5. **Validate.** The controller checks the proposal against the stage rules before running it.
+6. **Show the next tool.** The room shows the canvas, typing pad or code editor when the next question needs it.
 
-### System-design canvas
+---
 
-When a question calls for architecture, the candidate can draw a design on the canvas and explain the decisions. The visual response becomes part of the assessment evidence. The canvas is an optional action within the interview, not a separate stage.
+## 4. Interview tools
 
-### Typing pad
+### Verbal interview
 
-When a question asks for code, syntax, or SQL, the typing pad appears in the interview room. The candidate submits a concise written response and the panel can continue the interview using it as evidence.
+Clarifying vague or unsupported answers, digging into projects without making up details, and opening competency areas that haven't been covered yet. This is the main mode of every stage.
 
-### GitHub project challenge
+### System-design canvas *(Version 2)*
 
-Candidates can select a project repository and discuss their own contribution while the panel continues its questions. Repository analysis and challenge preparation happen in the background. When ready, the interview can open a focused coding round in a temporary isolated workspace. The candidate investigates a described regression, may ask the assistant for conceptual guidance, and can run a focused test if the selected code can be executed practically. The test file is locked from the candidate.
+When a question needs architecture, the canvas opens inside the room. The candidate draws and explains, and the submitted drawing is analysed for **components, relationships, data flows, design quality and suggestions**. That analysis becomes part of the evidence. The canvas is a tool the panel chooses inside a stage, not a stage of its own.
 
-The submission is first evaluated for correctness against original project behavior. A correct solution is then compared with the reference approach. After the coding round, the candidate returns to the ongoing interview.
+### Typing pad *(Version 3)*
 
-## Closing and evaluation
+When the panel wants to check **syntax knowledge**, it asks for one small self-contained function or a single SQL query, and the typing pad appears automatically. It supports multi-line input and tab indentation. The answer is sent through the normal answer path with its formatting kept, so the panel reads real code.
 
-At the end of the interview, the platform completes the closing turn and compiles an evaluation from the session evidence. This can include the transcript, typed responses, canvas work, and repository assessment results when available. The assessment is intended to give reviewers concrete evidence across communication, technical understanding, problem solving, and project contribution.
+### Repository code editor *(Version 3)*
 
-## Interview room screenshots
+Once the background pipeline has a challenge ready, the panel can open a **coding round in the candidate's own project**:
 
-![Version 2 interviewer panel and live interview](screenshots/interview-room/04_lead_tech_interviewer_turn.png)
+1. The interview clock pauses and the editor opens with a **five-minute** window.
+2. The candidate reads **`problem.md`** (what's broken, never the fix) and **`PROJECT_MAP.md`**, then investigates the module they said they built.
+3. They can ask the **guidance-only AI assistant**, which knows the whole repository and can explain the code, the failure and syntax, but won't give the solution.
+4. On the runnable path, they press **Run** to execute a **locked** `test.py` they can't open or edit.
+5. They press **Submit**, or the editor submits automatically when time runs out.
+6. The fix is judged in **two steps**: correctness first, then a comparison with the original implementation, *only if correct*.
+7. The sandbox is deleted, the interview clock resumes, and the panel carries on.
 
-*The Version 2 room shows the interviewer panel, current question, candidate controls, and live transcript.*
+**Why it's hard to bluff.** The panel first hears the candidate describe their role and contribution, and the bug is placed in exactly the part they claim. Overstating means facing code you can't fix. Understating shows up as a small contribution.
+
+---
+
+## 5. What each stage allows
+
+| | Clarify | Project | New area | Canvas | Typing pad | Repo challenge | Conclude |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| **Normal** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ *when ready* | ✅ |
+| **Extended** | ✅ | ✅ | ✅ | | ✅ | | ✅ |
+| **Final** | final question | | | | ✅ | | ✅ |
+
+---
+
+## 6. Closing and evaluation
+
+After the final answer, the panel gives a closing statement. When that speech finishes, the report is generated from all the session evidence:
+
+- Scores for role, skills, experience, qualifications, technical depth, communication, problem solving, answer quality and project contribution.
+- Repository challenge **correctness** and **approach comparison**, with checked correctness outweighing spoken claims.
+- Canvas diagram insights.
+- Strengths, concerns, hire reasons and reject reasons.
+- A final recommendation: **Strong Hire · Hire · Consider · Do Not Hire**.
+
+Recruiters review it in the dashboard, compare candidates on the leaderboard and can export a PDF.
+
+---
+
+## Screenshots
+
+![Version 2 interviewer panel](screenshots/interview-room/04_lead_tech_interviewer_turn.png)
+*Version 2: a role-specific interviewer asks a follow-up, with the panel and live transcript visible.*
 
 ![Version 2 system-design canvas](screenshots/interview-room/07_system_design_canvas_drawing.png)
-
-*The system-design canvas adds a visual response mode to the interview.*
+*Version 2: the system-design canvas.*
 
 ![Version 3 typing pad](screenshots/version-3/02_python_typing_pad.png)
-
-*The typing pad appears for a code response within the interview flow.*
+*Version 3: the typing pad appears for a syntax question.*
 
 ![Version 3 repository challenge](screenshots/version-3/04_repository_challenge_assistant.png)
+*Version 3: the repository challenge with `problem.md`, a locked `test.py` and the guidance-only assistant.*
 
-*The repository challenge combines project code, a problem description, and contextual guidance.*
+---
+
+Related: [System Architecture](architecture.md) · [Agentic Workflow](agent-workflow.md)

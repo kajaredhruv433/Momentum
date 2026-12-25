@@ -1,131 +1,295 @@
 # Momentum System Architecture
 
-This document describes the public product architecture across Versions 1–3. It focuses on responsibilities and information flow rather than private implementation details.
+This document describes how Momentum is built: its components, how information flows between them, and the design decisions behind the Version 3 repository assessment. It covers responsibilities and contracts. The core implementation is in a private repository.
 
-## System overview
+---
 
-Momentum combines a recruitment portal, a live interview room, a shared interview controller, and an optional repository assessment. The controller owns the interview lifecycle and coordinates panel decisions, voice services, candidate responses, and interview tools. Repository analysis is prepared separately while the interview continues.
+## 1. System overview
+
+Momentum has three user-facing parts and one backend that coordinates them:
 
 ```mermaid
 flowchart LR
-    Candidate[Candidate] --> Portal[Candidate portal]
-    Recruiter[Recruiter] --> Portal
-    Portal <--> App[Application services]
-    Candidate <--> Room[Interview room]
-    Room <--> Controller[Interview controller]
-    App <--> Controller
-    Controller <--> Context[Role and candidate context]
-    Controller <--> Voice[Realtime speech services]
-    Controller --> Panel[Coordinated interviewer roles]
-    Controller --> Canvas[System-design canvas analysis]
-    Controller --> Typing[Code and SQL typing pad]
-    Controller --> Records[(Interview state and evaluation)]
-    Candidate -->|Selects repository and describes contribution| Intake[Background repository analysis]
-    Intake --> Challenge[Focused challenge preparation]
-    Challenge --> Sandbox[Isolated temporary workspace]
-    Room <--> Editor[Embedded assessment editor]
-    Editor <--> Sandbox
-    Sandbox --> Judge[Correctness check then approach comparison]
-    Judge --> Records
+    Candidate([Candidate]) --> Portal
+    Recruiter([Recruiter]) --> Portal
+    Candidate --> Room
+    Portal[Recruitment portal<br/>Next.js] --> API
+    Portal --> Mongo
+    Room[Interview room<br/>React · Vite] <-->|HTTP · WebSocket| API
+    Editor[Repository code editor<br/>+ assistant] <--> API
+
+    subgraph Backend [FastAPI backend]
+        API[API layer]
+        Controller[Interview controller<br/>state machine · server clock]
+        Stages[Stage decision engine<br/>Normal · Extended · Final]
+        PanelGen[Panel generator<br/>personas + voices]
+        Canvas[Canvas analysis]
+        Pipeline[Repository pipeline<br/>LangGraph]
+        Evaluator[Two-step evaluator]
+        Reports[Report generator]
+    end
+
+    API --> Controller
+    Controller --> PanelGen
+    Controller --> Stages
+    Controller --> Canvas
+    Controller -->|background task| Pipeline
+    Pipeline --> Evaluator
+    Controller --> Reports
+    Evaluator --> Reports
+
+    Stages --> Meta[Meta Muse Spark]
+    PanelGen --> Meta
+    Canvas --> Meta
+    Pipeline --> Meta
+    Reports --> Meta
+    Room <-->|STT · TTS| Eleven[ElevenLabs]
+    Pipeline --> GH[GitHub REST]
+    Pipeline --> Day[Daytona sandbox]
+    Editor --> Day
+    Controller --> Mongo[(MongoDB)]
+    Pipeline --> Mongo
+    Pipeline --> SQLite[(SQLite)]
 ```
 
-The panel consists of distinct interviewer roles coordinated through one interview state and decision flow. It adapts questions and speakers based on the candidate's answers, role context, covered competencies, and available tools. This is an agentic interview experience with a controlled lifecycle, rather than an unbounded conversation.
-
-## Frontend and backend architecture
-
-Momentum is composed of multiple cooperating application surfaces rather than a single chatbot page:
-
-| Component | Implementation | Responsibility |
+| Component | Stack | Responsibility |
 |---|---|---|
-| **Recruitment portal** | Next.js, React, TypeScript | Candidate and recruiter flows, including jobs, applications, and interview setup. |
-| **Interview room** | React, Vite | Voice interview UI, live transcript, interviewer panel, canvas, typing pad, and coding assessment. |
-| **Backend services** | Python, FastAPI, Uvicorn | API boundary for product workflows, interview controller, state transitions, and realtime event coordination. |
-| **Interview persistence** | MongoDB | Product and interview records used across candidate, recruiter, and interview experiences. |
-| **Assessment lifecycle storage** | SQLite and MongoDB | Assessment lifecycle metadata and repository analysis context. |
-| **Realtime speech** | WebSockets and ElevenLabs | Speech input and voice output integrated with the live interview flow. |
-| **External execution and repository services** | GitHub and Daytona | Read the selected project and provide an isolated workspace for the coding round. |
-| **Model services** | Meta Muse Spark through Meta Model API and Baseten | Interview reasoning, challenge preparation, and candidate-facing conceptual assistance. |
+| **Recruitment portal** | Next.js, React, TypeScript, Tailwind, Firebase Auth | Jobs, applications, resumes, interview scheduling, recruiter dashboards, leaderboard, scorecards |
+| **Interview room** | React, Vite | Device check, GitHub project selection, panel tiles, live transcript, voice controls, canvas, typing pad |
+| **Repository code editor** | Embedded web workspace | File explorer, editor tabs, terminal, status panel, Run and Submit, guidance-only assistant |
+| **Backend** | Python, FastAPI, Uvicorn, Pydantic | API boundary, interview controller, decision engine, background pipeline, evaluation, reports |
+| **Interview persistence** | MongoDB | Interviews, questions, answers, panels, reports |
+| **Repository knowledge** | MongoDB (separate database) | Commit-scoped code chunks, symbols and vectors for retrieval |
+| **Assessment lifecycle** | SQLite (WAL mode) | Assessment status, challenge metadata, submission results |
+| **Model services** | Meta Muse Spark through the Meta Model API | Panel creation, next-turn decisions, canvas and resume analysis, challenge proposals, test authoring, assistant, reports |
+| **Voice** | ElevenLabs | Realtime speech-to-text via a WebSocket relay; text-to-speech with a voice per persona |
+| **Execution** | Daytona | Temporary isolated sandboxes for the coding round |
+| **Source access** | GitHub OAuth and REST API | Connect an account, list and select repositories, read a pinned snapshot |
 
-The two frontends reflect different interaction needs: the portal handles standard hiring workflows, while the interview room maintains an active realtime session. Backend services connect these surfaces to shared application state and external capabilities. This separation keeps product navigation, live interview interaction, model decisions, persistence, and remote execution as identifiable engineering concerns.
+---
 
-### End-to-end software workflow
+## 2. Design principle: the controller is the source of truth
 
-1. Candidate and recruiter actions enter through the portal and are handled by application services.
-2. Interview setup supplies candidate and role context to a new session.
-3. The interview room communicates with the backend using request/response operations and realtime events.
-4. The server records responses, advances the bounded interview lifecycle, and coordinates speech and model services.
-5. If a repository assessment is selected, background preparation runs while the live interview continues.
-6. When ready, the candidate edits in a temporary Daytona workspace; optional focused tests run there.
-7. The backend returns the assessment result to the interview flow and incorporates available evidence into the final evaluation.
+Momentum keeps **proposals** separate from **authority**:
 
-This involves software engineering concerns alongside the agentic behavior: cross-frontend integration, API contracts, persistence, asynchronous work, realtime state, authentication and external services, error boundaries, and isolation of untrusted code execution.
+- The **AI model proposes**: the next action, the question, which panel member asks it, and a candidate bug.
+- The **server decides**: whether the action is allowed in this stage, whether the panel member exists, whether the repository challenge is actually `READY`, whether a bug patch passes validation, and when stages change.
+- The **browser displays**: it renders state and sends candidate input, and never decides progression.
 
-## The bounded adaptive interview
+The interview lifecycle is an explicit state machine:
 
-The platform manages a timed sequence of Normal, Extended, and Final stages. The server-side lifecycle controls stage transitions and the session clock. Within each stage, the interviewer can choose among relevant follow-ups and assessment modes. A canvas prompt, a typing-pad question, or a repository challenge is a possible interview action, not a separate stage.
+```
+PREPARING → PANEL_READY → STARTING → WAITING_FOR_FIRST_QUESTION
+        → NORMAL → EXTENDED → FINAL
+        → CONCLUDING → WAITING_FOR_CLOSING_SPEECH → REPORTING → COMPLETED
+                                                   (ERROR from any state)
+```
+
+See [`showcase/backend/interview_state.py`](../showcase/backend/interview_state.py) and [`showcase/backend/interview_timer.py`](../showcase/backend/interview_timer.py).
+
+---
+
+## 3. The bounded, adaptive interview
+
+### Server-side clock
+
+The timer starts **when the first question is spoken**, not when the page loads. It is saved with the interview state, so it survives restarts, and it can be **paused**. The repository coding round pauses it, and the paused time is excluded when it resumes.
+
+| Rule | Stage |
+|---|---|
+| `elapsed < base_time` *(default 30 min)* | **NORMAL** |
+| `base_time ≤ elapsed < extended_time` *(default 45 min)* | **EXTENDED** |
+| `elapsed ≥ extended_time` | **FINAL** |
+
+The model can conclude early when the panel has enough evidence. It can never extend the interview past the lifecycle.
+
+### Turn processing
 
 ```mermaid
-stateDiagram-v2
-    [*] --> Normal
-    Normal --> Extended: Stage time reached
-    Normal --> Conclusion: Early close when appropriate
-    Extended --> Final: Stage time reached
-    Final --> Conclusion: Final response complete
-    Conclusion --> Evaluation: Closing completes
-    Evaluation --> [*]
+sequenceDiagram
+    participant C as Candidate
+    participant UI as Interview room
+    participant API as FastAPI
+    participant IC as Interview controller
+    participant LLM as Meta Muse Spark
+    participant DB as MongoDB
+    C->>UI: Speak (STT) or type (typing pad)
+    UI->>API: POST /answer
+    API->>IC: Validate and record answer
+    IC->>DB: Persist question, answer and history
+    IC-->>UI: candidate_answer, decision_processing events
+    IC->>IC: Determine stage from server clock
+    IC->>LLM: Stage prompt with role, resume, history,<br/>covered areas, panel, challenge readiness
+    LLM-->>IC: Proposed status, domain, question, panel member
+    IC->>IC: Validate proposal against stage rules
+    IC->>DB: Persist next action
+    IC-->>UI: Next speaker, question and tool (canvas / pad / editor)
+    UI-->>C: Persona speaks the question (TTS)
 ```
 
-The fixed stage framework keeps the interview within a known variable time budget: a session can use the normal path or continue through deeper extended and final stages. The interviewer remains responsive to the candidate while the lifecycle prevents the session from expanding indefinitely.
+Each stage allows its own set of actions:
 
-## Repository challenge preparation
+| Stage | Allowed actions |
+|---|---|
+| **Normal** | `clarification` · `project` · `area` · `draw` (canvas) · `code` (typing pad) · `repo_assessment` (only when `READY`) · conclude |
+| **Extended** | `clarification` · `project` · `area` · `code` · conclude |
+| **Final** | `final` · `code` · conclude |
 
-1. The candidate connects GitHub and selects a repository for discussion and possible assessment.
-2. During the interview, the panel asks what the candidate built, their role, contribution, and technology choices.
-3. After contribution context is available, repository analysis and challenge preparation run in the background while the interview continues.
-4. The preparation process uses a pinned project snapshot to identify a relevant, bounded code area and prepare a problem description.
-5. A challenge is staged in a temporary isolated workspace. The original repository is not modified, and candidate changes are not pushed upstream.
-6. When the challenge is ready, the interviewer can open the coding round. The interview resumes after submission and evaluation.
+If the model returns something that is not allowed, the controller does not run it. If it asks for the repository challenge before the challenge is ready, the turn becomes a project-discussion question instead.
 
-The repository assessment tests a claim in context: the candidate must discuss their contribution and then reason about code in a project they selected. The challenge is intended to be scoped to a relevant change rather than require rebuilding the entire project.
+---
 
-## Conditional execution and locked tests
+## 4. Repository pipeline (Version 3)
 
-The assessment has two execution paths depending on whether the selected behavior can be tested practically in isolation:
+### Trigger
 
-| Assessment path | Workspace behavior | Candidate experience |
+The panel asks about the selected project early on: the candidate's role, contribution, tech stack and how much they built. When that answer is recorded, the backend creates an assessment record and **queues the pipeline as a background task**. The answer returns right away and the interview continues.
+
+### Pipeline stages
+
+The pipeline is a **LangGraph state graph**:
+
+```mermaid
+flowchart LR
+    F[fetch_snapshot] --> I[inventory] --> X[index_original_snapshot] --> P[prepare_challenge]
+```
+
+| Step | What it does |
+|---|---|
+| **fetch_snapshot** | Resolves the branch head and **pins the assessment to that commit SHA**. Reads the tree and blobs through the GitHub REST API. Skips build and vendor folders, credential-like files, large binaries and unsupported assets, within file-count and byte limits. |
+| **inventory** | Maps the project: files, Python AST symbols, approximate declarations for other languages, bounded import relationships and framework detection (FastAPI, Flask, Django, React, Next.js, Vue, Express, LangChain, LangGraph, PyTorch, TensorFlow, …). |
+| **index_original_snapshot** | Builds a **commit-scoped, hierarchical index**: files, then symbols (signature, summary, calls), then line-bounded source chunks. It scrubs common secret patterns and stores everything in MongoDB with locally computed feature-hash vectors, so no external embedding service is needed. A separate LangGraph retrieval graph goes down this hierarchy, from module to symbol to source, to give the challenge generator and the assistant exactly the context they need. |
+| **prepare_challenge** | Maps the candidate's claims to code, has the model propose a bounded regression, validates it, and builds the sandbox (see below). |
+
+### Status lifecycle
+
+```
+queued → fetching → analyzing → preparing → ready
+                                         ↘ failed
+```
+
+The interview controller checks this status. The panel is offered the repository option **only** once it reaches `ready`.
+
+### Challenge preparation
+
+1. **Map claims to code.** The candidate's own description of their contribution, the repository map and the relevant source are given to the model. It proposes a target file and function **inside the area the candidate says they built**.
+2. **Structured proposal.** The model returns the target path and function, an exact old snippet and its replacement, the intended behaviour, the visible broken behaviour, private recovery notes, the minimal runtime dependencies, and whether a local test is feasible.
+3. **Deterministic validation.** Before anything is written:
+   - the file must be eligible,
+   - the old snippet must appear **exactly once**,
+   - the change must stay **inside the named function** (Python) or the named declaration (JS/TS),
+   - Python source must **parse before and after** the patch.
+
+   A proposal that fails any check never becomes a challenge.
+4. **Sandbox build.** A Daytona sandbox clones the repository **at the pinned commit**, then gets the modified file, **`problem.md`** (affected file and function, broken workflow, the function's job, never the fix) and **`PROJECT_MAP.md`**. A **private reference** is stored separately from anything the candidate can reach.
+
+### Two execution paths
+
+```mermaid
+flowchart TD
+    P[Validated challenge] --> Q{Can the claimed behaviour<br/>be tested in isolation?}
+    Q -->|Yes| A1[Install only the minimal dependencies]
+    A1 --> A2{Setup ok?}
+    A2 -->|No| A3[Restricted repair agent:<br/>inspect · CPU-only retry<br/>from an allow-list]
+    A3 --> A2
+    A2 -->|Yes| A4[Generate focused test.py]
+    A4 --> A5{Passes on original?<br/>Fails on injected bug?}
+    A5 -->|Yes| R1[READY: Run button enabled]
+    Q -->|No| B1[Reference-based challenge:<br/>no installs, no Run button]
+    B1 --> R2[READY]
+```
+
+| | **Runnable path** | **Reference-based path** |
 |---|---|---|
-| **Runnable focused behavior** | Prepare only the dependencies needed for the focused test and run a hidden validation file in the isolated workspace. | A Run action is available. The test file is locked from candidate read and edit operations. |
-| **Reference-based behavior** | Keep the challenge scoped to source analysis and reference comparison when running it would require heavyweight or unrelated infrastructure. | No dependency installation or Run action is required; the candidate still submits a code change for evaluation. |
+| **When** | The candidate's part can run with a small dependency set | The code depends on heavy or unavailable infrastructure, such as training code without model weights, external services or GPUs |
+| **Dependencies** | Minimal set for the target behaviour only | None installed |
+| **Test** | Generated and reviewed, then **self-checked on both versions**. Only a test that catches the bug and passes on the original is used | Not generated |
+| **Candidate sees** | Run and Submit | Submit |
+| **Verification** | Locked test plus reference comparison | Reference comparison |
 
-In both paths, `problem.md` describes the affected behavior and what the candidate needs to investigate. It does not expose the intended patch or private evaluation reference.
+When a challenge needs a synthetic image fixture (for example, an image-processing function), one is generated as part of setup. The editor's status panel shows each setup step as it happens.
 
-## Candidate guidance and evaluation
+---
 
-The assistant has access to relevant repository context to explain code structure, behavior, and programming concepts. Its intended role is guidance: it can help the candidate understand the problem without giving the completed challenge solution.
+## 5. The coding round
 
-Evaluation follows two steps:
+```mermaid
+sequenceDiagram
+    participant Panel as Panel (controller)
+    participant UI as Interview room
+    participant Ed as Code editor
+    participant API as Assessment API
+    participant D as Daytona sandbox
+    participant M as Meta Muse Spark
+    Panel->>UI: START_REPO_ASSESSMENT
+    UI->>Ed: Open editor (interview clock paused)
+    Ed->>API: POST /start (five-minute window starts)
+    Ed->>API: GET /files, GET /file
+    API->>D: Read files (test.py locked)
+    loop Investigate and fix
+        Ed->>API: PUT /file (save edits)
+        Ed->>API: POST /hint (optional)
+        API->>M: Repository context + challenge + unsaved code
+        M-->>Ed: Explanation only, never the fix
+        Ed->>API: POST /run (runnable path)
+        API->>D: Execute locked focused test
+        D-->>Ed: Test output
+    end
+    Ed->>API: POST /submit (or auto-submit at deadline)
+    API->>D: Evaluate submission
+    API->>D: Delete sandbox
+    API-->>UI: Result, then return to the interview
+    UI->>Panel: Interview clock resumes
+```
 
-1. **Correctness:** Determine whether the submitted change restores the intended behavior against the original project reference.
-2. **Approach:** If correct, compare the candidate's solution approach with the original implementation and assess its quality relative to that reference.
+- **Timer.** The five-minute window starts when the editor first opens, not while the challenge is being prepared. Submissions are accepted only inside the window the server recorded. When time runs out, the editor saves and submits automatically.
+- **Locked test.** The test path is refused by the file read and write endpoints themselves, so it can't be opened by any client. The candidate can only *run* it.
+- **Assistant.** It uses the repository knowledge index, the challenge context and the candidate's current code. It may explain the module, the failure and the language concepts involved. It is told not to give the patch or the corrected code.
 
-This separates “did the fix work?” from “how does the fix compare to the project's original approach?” An incorrect change does not receive a positive approach comparison simply because it resembles part of the reference.
+---
 
-## Interview tools
+## 6. Two-step evaluation
 
-### System-design canvas
+```mermaid
+flowchart LR
+    S[Submission] --> C{Correctness<br/>vs original reference}
+    C -->|correct| A{Approach comparison}
+    C -->|incorrect| N[Approach not evaluated]
+    C -->|unverified| N
+    A --> A1[better_approach]
+    A --> A2[same_approach]
+    A --> A3[same_grade_different_approach]
+    A --> A4[lower_grade_approach]
+```
 
-The canvas lets candidates draw architecture and explain their design visually. The platform can assess the drawing alongside the spoken or typed explanation. It complements the verbal interview and remains available as an adaptive prompt within the staged session.
+1. **Correctness first.** The submission is checked in the sandbox against the original repository reference and, on the runnable path, the locked test. This is a deterministic evaluation, not an AI opinion.
+2. **Approach second, only if correct.** The fix is compared with the original implementation: better, the same, different but equal quality, or correct but weaker.
 
-### Interview typing pad
+The result goes into the final report, where **checked correctness outweighs spoken claims**. The overall recommendation (Strong Hire, Hire, Consider or Do Not Hire) uses the interview, project contribution, the challenge and communication together. If a candidate never reached the challenge, they are not penalised for it.
 
-The interviewer can ask a short code or SQL question during the normal interview. The room presents a typing pad when the question requires a typed response. The answer returns to the same interview flow and contributes evidence about syntax and coding fundamentals.
+---
 
-### Repository coding editor
+## 7. Data handling and isolation
 
-The coding editor is a separate interview tool for the selected-project challenge. It is backed by an isolated temporary workspace with candidate-editable project files, a problem description, and—when available—a Run action. A generated focused test is not exposed through candidate-facing file operations.
+| Concern | How it's handled |
+|---|---|
+| **Upstream safety** | The repository is only read through GitHub GET calls. Candidate edits live only in the sandbox and are never pushed. |
+| **Reproducibility** | Every assessment is pinned to one commit SHA. |
+| **Sensitive files** | Credential-like files are skipped during fetch, and common secret patterns are scrubbed from indexed chunks. |
+| **Workspace lifetime** | The sandbox is deleted after submission, an expiry sweeper removes abandoned ones, and the provider TTL is a final backstop. |
+| **Local storage** | Assessment lifecycle metadata is kept locally. Candidate source is kept only as **SHA-256 hashes**, not full copies. |
+| **OAuth** | State is checked against both the server and an HTTP-only cookie. Sessions expire. The repository selection is re-checked against the session's accessible repositories. |
+| **Credentials** | All provider keys stay on the backend. The browser only gets values meant for the browser. |
 
-## Privacy and public repository boundaries
+---
 
-GitHub access is used to read the candidate-selected repository for the assessment. Candidate edits take place in a temporary workspace, not in the upstream repository. Assessment workspaces are temporary and are removed after submission or expiry according to the service lifecycle.
+## 8. Frontend architecture
 
-This public repository intentionally explains behavior and boundaries without publishing private source, challenge-generation prompts, evaluation internals, credentials, or operational configuration. See [Security Policy](../SECURITY.md) for the public disclosure process.
+- **Two frontends, two jobs.** The portal handles standard hiring workflows with routing, dashboards and forms. The interview room is a single long-lived realtime session. Keeping them separate lets each be built for its own interaction pattern.
+- **Realtime event bus.** The room subscribes to `/api/interviews/{id}/events` for speaker changes, questions, stage updates, transcript and processing indicators. The client sends a heartbeat and reconnects on its own (see [`showcase/frontend/interviewWebSocket.js`](../showcase/frontend/interviewWebSocket.js)).
+- **Tools appear when needed.** The canvas, typing pad and code editor show up only when the current question asks for them, based on the question kind the server sends.
+- **Persona identity.** Each interviewer keeps a stable colour and voice across the spotlight, the gallery tiles and the transcript (see [`showcase/frontend/persona.js`](../showcase/frontend/persona.js)).
+
+---
+
+Related: [Interview Flow](interview-flow.md) · [Agentic Workflow](agent-workflow.md) · [API Showcase](../api/README.md) · [Security Policy](../SECURITY.md)

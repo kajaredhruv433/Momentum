@@ -1,51 +1,53 @@
 # Security Policy
 
-## Overview
-
-Momentum V2 is engineered with security, candidate privacy, and data isolation at its core. This document outlines the security architecture, credential management principles, and the process for reporting potential vulnerabilities.
+Momentum handles candidate resumes, interview audio and, in Version 3, read access to candidate GitHub repositories. Security and data isolation are built into the design.
 
 ---
 
-## Security Architecture Principles
+## Security design
 
-### 1. Zero Client-Side Credential Exposure
-- All third-party AI keys (Groq LPU keys, Google AI Studio Gemini keys, ElevenLabs API keys, and Qdrant Cloud credentials) are retained exclusively within backend environments.
-- Candidate browser sessions interact strictly with the backend via authenticated REST endpoints and WebSocket relays.
-- No third-party API tokens are ever delivered to or stored within the client-side JavaScript bundle.
+### Credentials stay on the server
+- Every provider credential (Meta Model API, ElevenLabs, GitHub OAuth, Daytona) stays in backend environment files and is never committed.
+- The browser talks only to Momentum's own REST and WebSocket endpoints. Provider tokens are never sent to client-side code.
 
-### 2. Audio & Data Privacy
-- Candidate audio data captured during interviews is processed strictly in-memory or streamed directly through secure WebSockets to the speech transcription pipeline.
-- Audio chunks are not permanently logged or exposed via unauthenticated endpoints.
-- Transcripts and evaluation reports are scoped strictly to the candidate's authenticated interview session ID.
+### Server-owned interview state
+- The interview clock, stage transitions and conclusion are controlled only by the backend state machine.
+- Events from the browser, such as "speech started", are checked on the server before they affect the session.
+- Model outputs are treated as **proposals**. Each one is validated against stage rules before it runs.
 
-### 3. Server-Side Timer & State Integrity
-- Interview clocks, duration limits, and stage transitions are controlled exclusively by the backend state machine.
-- Client-side event emissions (such as audio playback commencement) undergo server-side validation to prevent tampering or race conditions.
+### Repository access (Version 3)
+- **Read-only.** Repositories are read through GitHub GET calls. Candidate changes are never pushed upstream.
+- **OAuth integrity.** OAuth state is checked against both server-side state and an HTTP-only cookie. Sessions expire, and repository selection is re-checked against the repositories the session can access.
+- **Pinned snapshots.** Each assessment uses one commit SHA.
+- **Sensitive content filtering.** Credential-like files are skipped during ingestion, and common secret patterns are scrubbed from indexed source.
+- **Encrypted tokens.** Where evaluator access tokens are stored, they are encrypted with a key derived from a server secret.
 
-### 4. Resilient Multi-Key Token Bucket Rotation
-- API requests dispatched to external LLM providers utilize dynamic key rotation and rate-limit tracking across multiple credential sets.
-- This design isolates individual key exhaustion without risking service disruption or exposing credential metadata in network payloads.
+### Isolated code execution
+- All candidate code runs in a **temporary Daytona sandbox**, separate from the host and from other interviews.
+- Hidden focused tests are **blocked at the file API**: they can be executed but not read or edited through the editor.
+- Sandboxes are deleted after submission. An expiry sweeper removes abandoned ones, and the provider TTL is a final backstop.
+- Candidate source is kept locally only as SHA-256 hashes, not full copies.
+
+### Audio and candidate privacy
+- Candidate audio is streamed through a WebSocket relay to speech-to-text and is not stored as audio files.
+- The candidate's camera tile is a local preview only. No video or audio is recorded from it.
+- Transcripts and reports belong to their interview session. Full reports are served through recruiter routes, not candidate routes.
 
 ---
 
-## Intellectual Property & Codebase Access Policy
+## Source code
 
-To protect project innovations, proprietary reasoning algorithms, and multi-agent coordination architectures from unauthorized copying or scraping, the production implementation repositories are hosted privately.
-
-- **Public Repository Scope**: Contains architectural specifications, system design whitepapers, API contracts, workflow diagrams, sample schemas, and video demonstrations.
-- **Recruiter & Evaluator Access**: Engineering hiring teams, recruiters, and academic evaluators can request full access to the underlying backend (FastAPI) and frontend (Next.js) repositories by contacting the author directly.
+This repository is the public showcase: architecture, product behaviour, diagrams, screenshots and selected supporting code. **The main project and core code are in a private repository.**
 
 ---
 
-## Reporting Security Issues
+## Reporting a security issue
 
-If you identify a security vulnerability or privacy concern within this project or its specifications, please report it responsibly:
+If you find a vulnerability or privacy concern in this project or its design, please report it privately:
 
-1. **Email**: Contact the repository maintainer directly at [kajaredhruv3@gmail.com](mailto:kajaredhruv3@gmail.com) or via GitHub ([@kajaredhruv433](https://github.com/kajaredhruv433)).
-2. **Details to Include**:
-   - Detailed description of the vulnerability.
-   - Steps to reproduce or proof-of-concept payload.
-   - Potential impact on system confidentiality, integrity, or availability.
-3. **Response Commitment**: All security disclosures will be acknowledged within 48 hours, followed by a remediation plan and validation.
+- **Email:** [kajaredhruv3@gmail.com](mailto:kajaredhruv3@gmail.com)
+- **GitHub:** [@kajaredhruv433](https://github.com/kajaredhruv433)
 
-Please do not open public GitHub issues for security vulnerabilities.
+Please include a description of the issue, steps to reproduce it and the likely impact. Reports are acknowledged within 48 hours.
+
+Please don't open public GitHub issues for security vulnerabilities.
